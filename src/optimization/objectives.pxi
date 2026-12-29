@@ -1,6 +1,6 @@
 # Coordinate transforms and allocation-free SciPy objective calls.
 from libc.math cimport llround
-from libc.stdint cimport uint64_t, uint32_t, int64_t, int32_t
+from libc.stdint cimport uint64_t, uint32_t, int64_t, int32_t, uint8_t
 from libc.string cimport memcpy
 
 
@@ -92,12 +92,16 @@ cdef class _Objective:
     cdef R_c_fn fn, verify_zero
     cdef int dim
     cdef cnp.ndarray buffer
+    cdef const uint8_t[::1] stop_flag
+    cdef unsigned int eval_count
 
-    cdef void configure(self, int dim, R_c_fn fn, R_c_fn verify_zero):
+    cdef void configure(self, int dim, R_c_fn fn, R_c_fn verify_zero, const uint8_t[::1] stop_flag=None):
         self.dim = dim
         self.fn = fn
         self.verify_zero = verify_zero
         self.buffer = np.empty(dim, dtype=np.float64)
+        self.stop_flag = stop_flag
+        self.eval_count = 0
 
     cdef const double* _coordinates(self, const double* x) noexcept nogil:
         return x
@@ -108,6 +112,10 @@ cdef class _Objective:
         cdef double score
         cdef bint solved
         cdef cnp.ndarray solution
+
+        self.eval_count += 1
+        if (self.eval_count & 255) == 0 and self.stop_flag is not None and self.stop_flag[0]:
+            raise _ExternalStop()
 
         if self.fn == NULL:
             raise RuntimeError("Objective has no evaluation function")

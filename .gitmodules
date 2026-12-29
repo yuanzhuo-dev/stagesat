@@ -1,3 +1,6 @@
 [submodule "Benchmarks"]
 	path = Benchmarks
 	url = https://github.com/stagesat-solver/stagesat-benchmarks.git
+[submodule "third-party/cvc5"]
+	path = third-party/cvc5
+	url = https://github.com/cvc5/cvc5.git

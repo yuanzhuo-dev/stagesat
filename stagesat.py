@@ -21,6 +21,7 @@ import importlib
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent / 'src'))
 from src.utils.sort import Sort
+from src.bitblast import Cvc5RelaxWorker, resolve_cvc5_binary
 import src.optimization.mcmc_cython as op_mcmc
 import src.utils.verification as verification
 np.set_printoptions(precision=2000, suppress=True)
@@ -106,6 +107,24 @@ def get_parser():
     parser.add_argument("--time", help="benchmarking mode", default=False, action='store_true')
     parser.add_argument("--genOnly", help="generate code only, without deciding satisfiability", default=False,
                         action='store_true')
+    parser.add_argument("--cvc5-worker", dest="cvc5_worker", action="store_true", default=True,
+                        help="run parallel cvc5 conflict-directed bit-level relaxation worker (default: enabled)")
+    parser.add_argument("--no-cvc5-worker", dest="cvc5_worker", action="store_false",
+                        help="disable parallel cvc5 worker (legacy StageSAT only)")
+    parser.add_argument("--cvc5-bin", type=str, default=None,
+                        help="path to cvc5 binary (default: third-party/cvc5/build/bin/cvc5, then PATH)")
+    parser.add_argument("--bb-granularity", choices=["bands", "perbit"], default="bands",
+                        help="bit-level assumption granularity for cvc5 worker (default: bands)")
+    parser.add_argument("--bb-warmup-restarts", type=int, default=3,
+                        help="unsuccessful Phase 1 restarts before spawning cvc5 worker (default: 3)")
+    parser.add_argument("--bb-warmup-time", type=float, default=0.5,
+                        help="seconds without passing Phase 1 gate before spawning cvc5 worker (default: 0.5)")
+    parser.add_argument("--bb-per-call-ms", type=int, default=2500,
+                        help="per-query timeout in ms for guided incremental cvc5 calls (default: 2500)")
+    parser.add_argument("--bb-max-iters", type=int, default=6,
+                        help="max conflict-directed relaxation iterations before unrestricted solve (default: 6)")
+    parser.add_argument("--bb-timeout", type=float, default=0.0,
+                        help="global timeout in seconds for cvc5 worker (0 = unlimited, default: 0)")
     return parser
 
 def configure(args):
@@ -172,45 +191,65 @@ def main():
         print("[stagesat] Warning: failed to persist f32 mask:", _e)
     if args.showTime:
         print("[stagesat] ENTERING: main")
-    X_star, R_star, solve_cpu_time = op_mcmc.mcmc(args)
+    worker2_factory = None
+    if args.cvc5_worker:
+        cvc5_bin = resolve_cvc5_binary(args.cvc5_bin)
+        if cvc5_bin and os.path.exists("STAGESAT_IN.txt"):
+            with open("STAGESAT_IN.txt") as f:
+                smt_path = f.read().rstrip()
+            if smt_path and os.path.exists(smt_path):
+                with open(smt_path) as f:
+                    smt_text = f.read()
+                worker2_factory = lambda prob: Cvc5RelaxWorker(
+                    smt_text=smt_text,
+                    orig_vars=orig_vars,
+                    symbol_table=symbolTable,
+                    defined_indices=prob.defined,
+                    anchors=prob.anchors,
+                    verify_fn=prob.verify,
+                    stop_flag=prob.stop_flag,
+                    cvc5_bin=cvc5_bin,
+                    granularity=args.bb_granularity,
+                    max_iters=args.bb_max_iters,
+                    per_call_ms=args.bb_per_call_ms,
+                    timeout=args.bb_timeout,
+                    show_result=args.showResult,
+                )
+        elif not args.suppressWarning:
+            sys.stderr.write("[stagesat] Warning: cvc5 binary not found; running without parallel cvc5 worker.\n")
+
+    X_star, R_star, status, solve_cpu_time = op_mcmc.mcmc(args, worker2_factory=worker2_factory)
     if X_star.ndim == 0:
         X_star = np.array([X_star[()]])
-    if R_star == 0:
-        print('sat')
-    else:
-        print('unsat')
+    print(status)
     has_float32 = any(t == Sort.Float32 for t in symbolTable.values())
     if has_float32:
         X_star = np.array(create_typed_input(X_star, symbolTable))
-    if R_star == 0 and args.showModel:
+    if status == 'sat' and args.showModel:
         print_smt2_model(X_star, symbolTable, orig_vars)
     if args.showResult:
         print(f"X_star (final) {X_star}")
         print(f"R_star (final) {R_star}")
     t_mcmc = time.time()
-    if args.verify:
+    if args.verify and status in ('sat', 'unsat'):
         if args.showTime:
             print("[stagesat] verify X_star with z3 front-end")
         verified = verification.verify_solution(expr_z3, X_star, symbolTable, printModel=args.printModel)
-        if verified and R_star != 0:
+        if verified and status != 'sat':
             sys.stderr.write("WARNING!!!!!!!!!!!!!!!! Actually sat.\n")
-        elif not verified and R_star == 0:
+        elif not verified and status == 'sat':
             sys.stderr.write("WARNING!!!!!!!!!!!!!!!  Wrong model !\n")
-        else:
-            pass
-    if args.verify2:
+    if args.verify2 and status in ('sat', 'unsat'):
         if args.showTime:
             print("[stagesat] verify X_star with build/R_verify")
         sys.path.insert(0, os.path.join(os.getcwd(), "build/R_verify"))
         import foo_verify
         importlib.reload(foo_verify)
         verify_res = foo_verify.R(*X_star) if foo_verify.dim == 1 else foo_verify.R(*(X_star))
-        if verify_res == 0 and R_star != 0:
+        if verify_res == 0 and status != 'sat':
             sys.stderr.write("WARNING from verify2 (using include/R_verify/stagesat.h) !!!!!!!!!!!!!!!! Actually sat.\n")
-        elif verify_res != 0 and R_star == 0:
+        elif verify_res != 0 and status == 'sat':
             sys.stderr.write("WARNING from verify2  (using include/R_verify/stagesat.h) !!!!!!!!!!!!!!!  Wrong model ! \n")
-        else:
-            pass
     t_verify = time.time()
     if args.showSymbolTable:
         print(symbolTable)

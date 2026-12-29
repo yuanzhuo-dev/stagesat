@@ -5,6 +5,7 @@ the function pointer types below and compile into the same extension.
 """
 
 import os
+import resource
 import sys
 import time
 import warnings
@@ -14,9 +15,9 @@ cimport numpy as cnp
 from cpython.pycapsule cimport PyCapsule_GetPointer
 
 if __package__:
-    from ._search import Search, _ZeroFound, BasinHoppingCallback, noop_min
+    from ._search import Search, _ZeroFound, _ExternalStop, BasinHoppingCallback, noop_min
 else:  # Direct import of the in-place extension from src/optimization.
-    from _search import Search, _ZeroFound, BasinHoppingCallback, noop_min
+    from _search import Search, _ZeroFound, _ExternalStop, BasinHoppingCallback, noop_min
 
 ctypedef double (*R_c_fn)(const double*) noexcept nogil
 ctypedef void (*R_vec_c_fn)(const double*, double*) noexcept nogil
@@ -70,10 +71,11 @@ cdef class _Problem:
     cdef int n_res
     cdef R_c_fn square_fn, ulp_fn, exact_ulp_fn, verify_fn
     cdef R_vec_c_fn residual_fn, project_fn
-    cdef readonly cnp.ndarray f32, f64
+    cdef readonly cnp.ndarray f32, f64, stop_flag
 
     def __init__(self):
         self.dim = foo_square.dim
+        self.stop_flag = np.zeros(1, dtype=np.uint8)
         self.anchors = getattr(foo_ulp, "anchors", {})
         self.has_linear_proj = bool(getattr(foo_ulp, "has_linear_proj", 0))
         self.square_fn = <R_c_fn>PyCapsule_GetPointer(foo_square.R_c_capsule, "R_c")
@@ -148,17 +150,17 @@ cdef class _Problem:
 
     def square_objective(self, int power):
         cdef _ScaledObj objective = _ScaledObj(power)
-        objective.configure(self.dim, self.square_fn, self.verify_fn)
+        objective.configure(self.dim, self.square_fn, self.verify_fn, self.stop_flag)
         return objective
 
     def neighborhood(self, center):
         cdef _UlpNearObj objective = _UlpNearObj(_as_vector(center, self.dim), self.f32, self.f64)
-        objective.configure(self.dim, self.ulp_fn, self.verify_fn)
+        objective.configure(self.dim, self.ulp_fn, self.verify_fn, self.stop_flag)
         return objective
 
     def exact_neighborhood(self, center):
         cdef _UlpNearObj objective = _UlpNearObj(_as_vector(center, self.dim), self.f32, self.f64)
-        objective.configure(self.dim, self.exact_ulp_fn, self.verify_fn)
+        objective.configure(self.dim, self.exact_ulp_fn, self.verify_fn, self.stop_flag)
         return objective
 
     def gauss_newton(self, x):
@@ -166,12 +168,21 @@ cdef class _Problem:
             raise ValueError("Gauss–Newton requires a residual vector and at least two variables")
         return _log_space_gauss_newton(
             _as_vector(x, self.dim), self.residual_fn, self.verify_fn,
-            self.n_res,
+            self.n_res, 150, self.stop_flag,
         )
 
 
-def mcmc(args):
-    """Return the best assignment, its ULP score, and solve CPU time."""
-    start = time.process_time()
-    x, ulp = Search(_Problem(), args).run()
-    return x, ulp, time.process_time() - start
+def _total_cpu_time():
+    """Return combined user+system CPU seconds of this process and reaped children."""
+    r_self = resource.getrusage(resource.RUSAGE_SELF)
+    r_child = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return (r_self.ru_utime + r_self.ru_stime) + (r_child.ru_utime + r_child.ru_stime)
+
+
+def mcmc(args, worker2_factory=None):
+    """Return (best_assignment, ulp_score, status, combined_cpu_time)."""
+    start_cpu = _total_cpu_time()
+    problem = _Problem()
+    worker2 = worker2_factory(problem) if worker2_factory is not None else None
+    x, ulp, status = Search(problem, args, worker2=worker2).run()
+    return x, ulp, status, _total_cpu_time() - start_cpu

@@ -113,4 +113,9 @@ clean_cython:
 	@find $(CYTHON_DIR) -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 	@rm -rf $(CYTHON_DIR)/build
 
-.PHONY: copy gen clean compile compile_square compile_ulp test
+cvc5:
+	@echo "[StageSAT] Building third-party/cvc5..."
+	@cd third-party/cvc5 && ./configure.sh unrestricted --auto-download --ninja -DPython_EXECUTABLE=$$(which python3) && ninja -C build cvc5-bin
+	@echo "[StageSAT] cvc5 build complete: third-party/cvc5/build/bin/cvc5"
+
+.PHONY: copy gen clean compile compile_square compile_ulp test cython clean_cython cvc5

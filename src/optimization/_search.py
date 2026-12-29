@@ -2,6 +2,7 @@
 
 import itertools
 import random
+import time
 
 import numpy as np
 import scipy.optimize as op
@@ -14,11 +15,18 @@ class _ZeroFound(Exception):
         self.x = x
 
 
+class _ExternalStop(Exception):
+    """Parallel Worker 2 finished with a definitive SAT or sound UNSAT result."""
+
+
 class BasinHoppingCallback:
-    def __init__(self, threshold=-1.0):
+    def __init__(self, threshold=-1.0, stop_flag=None):
         self.threshold = threshold
+        self.stop_flag = stop_flag
 
     def __call__(self, x, f, accepted):
+        if self.stop_flag is not None and self.stop_flag[0]:
+            raise _ExternalStop()
         return f == 0 or (self.threshold > 0 and f < self.threshold)
 
 
@@ -138,27 +146,47 @@ def _starting_point(args, dim, restart):
 class Search:
     """Track the best ULP score across restarts, independently of each stage's seed."""
 
-    def __init__(self, problem, args):
+    def __init__(self, problem, args, worker2=None):
         self.problem = problem
         self.args = args
+        self.worker2 = worker2
+        self._worker2_started = False
+        self._unsuccessful_p1 = 0
+        self._loop_start = 0.0
         self.method = noop_min if args.method == 'noop_min' else args.method
         self.gate = args.round1_threshold
         if problem.can_refine:
             self.gate = max(self.gate, 1e-6)
-        self.callback = BasinHoppingCallback()
-        self.square_callback = BasinHoppingCallback(self.gate)
+        stop_flag = getattr(problem, 'stop_flag', None)
+        self.callback = BasinHoppingCallback(stop_flag=stop_flag)
+        self.square_callback = BasinHoppingCallback(self.gate, stop_flag=stop_flag)
         self.best_x = np.zeros(problem.dim)
         self.best_ulp = float('inf')
         self.reached_neighbors = False
         self.special_sweeps = 0
         self.best_projection = float('inf')
 
+    def _check_external(self):
+        stop_flag = getattr(self.problem, 'stop_flag', None)
+        if stop_flag is not None and stop_flag[0]:
+            raise _ExternalStop()
+
+    def _maybe_start_worker2(self, x_hat=None):
+        if self.worker2 is not None and not self._worker2_started:
+            self._worker2_started = True
+            self.worker2.start(x_hat=x_hat)
+
+    def _finite_best_seed(self):
+        if np.isfinite(self.best_ulp) and np.all(np.isfinite(self.best_x)):
+            return self.best_x
+        return None
+
     def run(self):
         cands, bit_start = _probe_candidates(
             self.problem.dim, self.problem.f32, self.problem.f64, self.problem.anchors)
         hit, scores = self.problem.probe(cands)
         if hit is not None:
-            return hit, 0.0
+            return hit, 0.0, "sat"
         try:
             if self.problem.dim <= 32:
                 bit_cands, bit_scores = cands[bit_start:], scores[bit_start:]
@@ -170,13 +198,35 @@ class Search:
                     bal = order[abs_c.min(axis=1) > 0.1 * abs_c.max(axis=1)]
                     for idx in dict.fromkeys([*order[:4], *bal[:4]]):
                         self._local_neighbors(bit_cands[idx], budget=40)
+            self._loop_start = time.monotonic()
             for restart in range(self.args.nStartOver):
+                self._check_external()
                 np.random.seed()
                 power, start = _starting_point(self.args, self.problem.dim, restart)
                 self._restart(power, start, restart / self.args.nStartOver)
+
+            # Worker 1 exhausted its restart budget: wait for Worker 2 for sound verdict.
+            if self.worker2 is not None:
+                self._maybe_start_worker2(self._finite_best_seed())
+                res = self.worker2.wait()
+                if res.status == "sat" and res.assignment is not None:
+                    return res.assignment, 0.0, "sat"
+                if res.status == "unsat":
+                    return self.best_x, self.best_ulp, "unsat"
+                return self.best_x, self.best_ulp, "unknown"
+            return self.best_x, self.best_ulp, "unknown"
         except _ZeroFound as solution:
-            return solution.x, 0.0
-        return self.best_x, self.best_ulp
+            return solution.x, 0.0, "sat"
+        except _ExternalStop:
+            res = self.worker2.result if self.worker2 is not None else None
+            if res is not None and res.status == "sat" and res.assignment is not None:
+                return res.assignment, 0.0, "sat"
+            if res is not None and res.status == "unsat":
+                return self.best_x, self.best_ulp, "unsat"
+            return self.best_x, self.best_ulp, "unknown"
+        finally:
+            if self.worker2 is not None:
+                self.worker2.stop()
 
     def _polish_exact(self, center):
         """Polish a rounded linear-projection hit using the exact DEQ ULP objective."""
@@ -271,6 +321,12 @@ class Search:
 
         force = progress > args.round1_force and not self.reached_neighbors
         if loss >= self.gate and not force:
+            self._unsuccessful_p1 += 1
+            warmup_restarts = getattr(args, 'bb_warmup_restarts', 3)
+            warmup_time = getattr(args, 'bb_warmup_time', 0.5)
+            if (self._unsuccessful_p1 >= warmup_restarts
+                    or (time.monotonic() - self._loop_start) >= warmup_time):
+                self._maybe_start_worker2(self._finite_best_seed())
             return
 
         self.reached_neighbors = True
@@ -278,6 +334,8 @@ class Search:
         if self.problem.can_refine and np.all(np.isfinite(x)):
             x = self._refine_and_snap(x, ulp, power)
             self._probe_definitions(x)
+        self._check_external()
+        self._maybe_start_worker2(x)
         self._hop_neighbors(x, loss)
 
     def _continuous_search(self, start, power, large_step):
