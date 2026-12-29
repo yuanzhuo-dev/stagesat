@@ -73,6 +73,18 @@ To view debug information, run the following command instead:
 python stagesat.py
 ```
 
+## Sound UNSAT & Parallel cvc5 Worker
+
+StageSAT now pairs its original search with a parallel incremental `cvc5` worker using **Conflict-Directed Bit-Level Relaxation**. Global `unsat` is only reported when proved on the unrestricted formula (or via an empty assumption core), making `unsat` verdicts sound; unresolved runs return `unknown`.
+
+### Get and build `cvc5`
+
+```bash
+git submodule update --init third-party/cvc5
+sudo apt install cmake ninja-build libgmp-dev m4
+make cvc5
+```
+
 ## Benchmarks
 
 The benchmark suites and reference results used in the StageSAT
